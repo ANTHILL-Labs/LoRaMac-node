@@ -136,7 +136,11 @@ void SX126xCheckDeviceReady( void )
     if( ( SX126xGetOperatingMode( ) == MODE_SLEEP ) || ( SX126xGetOperatingMode( ) == MODE_RX_DC ) )
     {
         SX126xWakeup( );
-        // Switch is turned off when device is in sleep mode and turned on is all other modes
+    }
+    /* Wio-SX1262: RadioSleep uses AntSwOff — STDBY_RC never went through the branch above, so FEM/RF
+     * path stayed off and join TX could look "silent" (no or weak air activity, no gateway RX). */
+    if( SX126xGetOperatingMode( ) != MODE_SLEEP )
+    {
         SX126xAntSwOn( );
     }
     SX126xWaitOnBusy( );
@@ -253,6 +257,12 @@ uint32_t SX126xGetRandom( void )
 
 void SX126xSetSleep( SleepParams_t sleepConfig )
 {
+#if defined(LORAMAC_ESP32_SX1262_STANDBY_INSTEAD_OF_SLEEP) && LORAMAC_ESP32_SX1262_STANDBY_INSTEAD_OF_SLEEP
+    /* Belt-and-suspenders: never send RADIO_SET_SLEEP on this port (see radio.c RadioSleep). */
+    (void)sleepConfig;
+    SX126xAntSwOff( );
+    SX126xSetStandby( STDBY_RC );
+#else
     SX126xAntSwOff( );
 
     uint8_t value = ( ( ( uint8_t )sleepConfig.Fields.WarmStart << 2 ) |
@@ -266,6 +276,7 @@ void SX126xSetSleep( SleepParams_t sleepConfig )
     }
     SX126xWriteCommand( RADIO_SET_SLEEP, &value, 1 );
     SX126xSetOperatingMode( MODE_SLEEP );
+#endif
 }
 
 void SX126xSetStandby( RadioStandbyModes_t standbyConfig )

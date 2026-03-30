@@ -29,6 +29,9 @@
 #include "sx126x.h"
 #include "sx126x-board.h"
 #include "board.h"
+#include "esp_log.h"
+
+static const char *TAG_PHY = "lora_phy";
 
 /*!
  * \brief Initializes the radio
@@ -434,7 +437,8 @@ bool RxContinuous = false;
 PacketStatus_t RadioPktStatus;
 uint8_t RadioRxPayload[255];
 
-bool IrqFired = false;
+/* volatile: set from GPIO ISR; read from task. Non-volatile can optimize away reloads on Xtensa GCC. */
+volatile bool IrqFired = false;
 
 /*
  * SX126x DIO IRQ callback functions prototype
@@ -1026,6 +1030,13 @@ uint32_t RadioTimeOnAir( RadioModems_t modem, uint32_t bandwidth,
 
 void RadioSend( uint8_t *buffer, uint8_t size )
 {
+    ESP_LOGI( TAG_PHY, "RadioSend: %u byte(s) (expect DIO1 pulse + IRQ TX_DONE when packet finishes on air)",
+              (unsigned)size );
+    if( size > 0 && size <= 64 )
+    {
+        ESP_LOGI( TAG_PHY, "RadioSend PHYPayload (wire order, join req ~23 B):" );
+        ESP_LOG_BUFFER_HEX_LEVEL( TAG_PHY, buffer, size, ESP_LOG_INFO );
+    }
     SX126xSetDioIrqParams( IRQ_TX_DONE | IRQ_RX_TX_TIMEOUT,
                            IRQ_TX_DONE | IRQ_RX_TX_TIMEOUT,
                            IRQ_RADIO_NONE,
@@ -1048,10 +1059,22 @@ void RadioSend( uint8_t *buffer, uint8_t size )
 
 void RadioSleep( void )
 {
+#if defined(LORAMAC_ESP32_SX1262_STANDBY_INSTEAD_OF_SLEEP) && LORAMAC_ESP32_SX1262_STANDBY_INSTEAD_OF_SLEEP
+    /* LoRaMac uses this as "radio idle" between windows. On this board, SET_SLEEP + wake often never
+     * clears BUSY (8s timeout, RST, lost cal). STDBY_RC keeps SPI sane; trade higher idle µA vs sleep. */
+    static bool s_logged_standby_instead_of_sleep;
+    if (!s_logged_standby_instead_of_sleep) {
+        ESP_LOGI(TAG_PHY, "RadioSleep -> STDBY_RC (chip SET_SLEEP disabled for Wio-SX1262 on ESP32)");
+        s_logged_standby_instead_of_sleep = true;
+    }
+    SX126xAntSwOff( );
+    SX126xSetStandby( STDBY_RC );
+#else
     SleepParams_t params = { 0 };
 
     params.Fields.WarmStart = 1;
     SX126xSetSleep( params );
+#endif
 
     DelayMs( 2 );
 }
@@ -1249,11 +1272,35 @@ void RadioOnDioIrq( void* context )
 
 void RadioIrqProcess( void )
 {
+    static uint32_t dio1_pulses_seen;
+    bool isIrqFired;
     CRITICAL_SECTION_BEGIN( );
-    // Clear IRQ flag
-    const bool isIrqFired = IrqFired;
+    // Merge: ISR flag, IRAM DIO1 edge counter (ESP32: GPIO ISR must not call flash e.g. RadioOnDioIrq),
+    // and level-high (line held until IRQ cleared).
+    uint32_t p = sx1262_dio1_pulse_count;
+    bool edge = ( p != dio1_pulses_seen );
+    dio1_pulses_seen = p;
+    isIrqFired = IrqFired;
     IrqFired = false;
+    if( edge )
+    {
+        isIrqFired = true;
+    }
+    if( SX126xGetDio1PinState( ) == 1 )
+    {
+        isIrqFired = true;
+    }
     CRITICAL_SECTION_END( );
+
+    /* Semtech gates IRQ register access on DIO1. If DIO1 never reaches the MCU (routing/polarity/noise),
+     * TX_DONE stays in the chip and the MAC never advances — still poll while driver thinks RF is active. */
+    {
+        RadioOperatingModes_t op = SX126xGetOperatingMode( );
+        if( ( op == MODE_TX ) || ( op == MODE_RX ) || ( op == MODE_RX_DC ) || ( op == MODE_CAD ) )
+        {
+            isIrqFired = true;
+        }
+    }
 
     if( isIrqFired == true )
     {
@@ -1270,6 +1317,7 @@ void RadioIrqProcess( void )
 
         if( ( irqRegs & IRQ_TX_DONE ) == IRQ_TX_DONE )
         {
+            ESP_LOGI( TAG_PHY, "IRQ TX_DONE: modem finished transmitting (JoinReq/data on air for this frame)" );
             TimerStop( &TxTimeoutTimer );
             //!< Update operating mode state to a value lower than \ref MODE_STDBY_XOSC
             SX126xSetOperatingMode( MODE_STDBY_RC );
@@ -1311,6 +1359,8 @@ void RadioIrqProcess( void )
                 }
                 SX126xGetPayload( RadioRxPayload, &size , 255 );
                 SX126xGetPacketStatus( &RadioPktStatus );
+                ESP_LOGI( TAG_PHY, "IRQ RX_DONE: %u bytes RSSI=%d SNR=%d", (unsigned)size,
+                          (int)RadioPktStatus.Params.LoRa.RssiPkt, (int)RadioPktStatus.Params.LoRa.SnrPkt );
                 if( ( RadioEvents != NULL ) && ( RadioEvents->RxDone != NULL ) )
                 {
                     RadioEvents->RxDone( RadioRxPayload, size, RadioPktStatus.Params.LoRa.RssiPkt, RadioPktStatus.Params.LoRa.SnrPkt );
@@ -1332,6 +1382,7 @@ void RadioIrqProcess( void )
         {
             if( SX126xGetOperatingMode( ) == MODE_TX )
             {
+                ESP_LOGW( TAG_PHY, "IRQ timeout in MODE_TX (header TX timeout — frame may not have completed)" );
                 TimerStop( &TxTimeoutTimer );
                 //!< Update operating mode state to a value lower than \ref MODE_STDBY_XOSC
                 SX126xSetOperatingMode( MODE_STDBY_RC );
@@ -1342,6 +1393,7 @@ void RadioIrqProcess( void )
             }
             else if( SX126xGetOperatingMode( ) == MODE_RX )
             {
+                ESP_LOGI( TAG_PHY, "IRQ timeout in MODE_RX (RX window ended, no packet)" );
                 TimerStop( &RxTimeoutTimer );
                 //!< Update operating mode state to a value lower than \ref MODE_STDBY_XOSC
                 SX126xSetOperatingMode( MODE_STDBY_RC );
@@ -1369,6 +1421,7 @@ void RadioIrqProcess( void )
 
         if( ( irqRegs & IRQ_HEADER_ERROR ) == IRQ_HEADER_ERROR )
         {
+            ESP_LOGW( TAG_PHY, "IRQ HEADER_ERROR (RX aborted)" );
             TimerStop( &RxTimeoutTimer );
             if( RxContinuous == false )
             {
